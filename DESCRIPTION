@@ -1,0 +1,23 @@
+Package: dftracer
+Type: Package
+Title: Trace R Code and Its I/O with 'DFTracer'
+Version: 0.0.0.9000
+Authors@R: person("Ray", "Andrew", email = "raydreww@gmail.com",
+    role = c("aut", "cre"))
+Description: Writes events from R code into a 'DFTracer' trace, so one trace
+    shows R functions, the I/O calls under them and run metadata. Regions,
+    function wrappers, loop tracing and tracing of other packages' functions
+    use the public C API of 'DFTracer'. Without 'DFTracer' installed, every
+    function is a no-op.
+License: MIT + file LICENSE
+URL: https://github.com/llnl-asr/r-dftracer
+BugReports: https://github.com/llnl-asr/r-dftracer/issues
+Depends: R (>= 4.0.0)
+Imports: utils
+Suggests: jsonlite, testthat (>= 3.0.0)
+Config/testthat/edition: 3
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+OS_type: unix
+SystemRequirements: DFTracer (optional, Linux): https://github.com/llnl-asr/dftracer
+RoxygenNote: 7.3.2

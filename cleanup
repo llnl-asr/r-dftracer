@@ -1,0 +1,3 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+rm -rf src/Makevars src/*.o src/*.so inst/dftracer

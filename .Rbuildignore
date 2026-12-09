@@ -1,0 +1,14 @@
+^\.ray$
+^docs$
+^NOTICE$
+^README\.md$
+^src/Makevars$
+^.*\.Rproj$
+^\.Rproj\.user$
+^inst/dftracer$
+^\.github$
+^\.clang-format$
+^AGENTS\.md$
+^CLAUDE\.md$
+^LICENSE\.md$
+^cran-comments\.md$
