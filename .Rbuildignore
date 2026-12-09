@@ -12,3 +12,4 @@
 ^CLAUDE\.md$
 ^LICENSE\.md$
 ^cran-comments\.md$
+^tools/test-configure\.sh$
