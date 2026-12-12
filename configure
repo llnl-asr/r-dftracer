@@ -1,0 +1,436 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Finds DFTracer and writes src/Makevars.
+#
+# Order:
+#   1. An installed DFTracer: DFTRACER_ROOT, pkg-config, the Python package.
+#   2. TODO: a prebuilt DFTracer download.
+#   3. A build from source with CMake into inst/dftracer. DFTRACER_R_SOURCE
+#      names a local DFTracer checkout; else the pinned commit is downloaded.
+#      DFTRACER_R_BUILD=0 skips this step.
+#   4. The stub, where every function is a no-op.
+# DFTRACER_R_STUB=1 goes to the stub at once.
+
+# The shell, sed and grep all read bytes, so a multibyte charset such as GBK
+# cannot make them split pkg-config output in different places.
+LC_ALL=C; export LC_ALL
+
+DFTRACER_R_REF="${DFTRACER_R_REF:-57da82d79e0a0186a1c63d160beb9d4e741ed082}"
+
+: "${R_HOME:=$(R RHOME)}"
+CC=$("${R_HOME}/bin/R" CMD config CC)
+CFLAGS=$("${R_HOME}/bin/R" CMD config CFLAGS)
+
+DFT_CPPFLAGS=""
+DFT_LIBS=""
+
+# The link fails on a DFTracer older than initialize_typed_region, or on a
+# header with the R layer whose library has no set_app_metadata_double.
+# The calls never run, but the linker must find them.
+try_flags() {
+  DFT_CPPFLAGS="-DDFT_HAVE_DFTRACER $1"
+  DFT_LIBS="$2"
+  cat > conftest.c <<EOF
+#include <dftracer/dftracer.h>
+int main(int argc, char** argv) {
+  (void)argv;
+  if (argc > 1000) initialize_typed_region(0, 0);
+#ifdef DFTRACER_TRACE_TYPE_R
+  if (argc > 1000) set_app_metadata_double(0, 0.0);
+#endif
+  return 0;
+}
+EOF
+  # $1 and $2 are shell words (pkg-config output or shq paths), so a path
+  # with a space stays one argument here and in the Makevars command lines.
+  if eval "set -- $1 conftest.c -o conftest $2" &&
+     ${CC} ${CFLAGS} "$@" >/dev/null 2>&1; then
+    rm -f conftest.c conftest
+    return 0
+  fi
+  rm -f conftest.c conftest
+  DFT_CPPFLAGS=""
+  DFT_LIBS=""
+  return 1
+}
+
+# Quotes $1 as one shell word.
+shq() { printf '%s\n' "$1" | sed -e "s/'/'\\\\''/g" -e "1s/^/'/" -e "\$s/\$/'/"; }
+
+find_libdir() {
+  for libdir in "$1/lib" "$1/lib64" "$1"/lib/*-linux-*; do
+    # A slimmed build keeps only libdftracer_core.so.<version>.
+    for f in "${libdir}"/libdftracer_core.so*; do
+      if [ -f "${f}" ]; then
+        printf '%s\n' "${libdir}"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+# The core library itself, by full path, since a slimmed install has no
+# unversioned libdftracer_core.so for -ldftracer_core.
+core_lib() {
+  for f in "$1"/libdftracer_core.so*; do
+    [ -f "${f}" ] && { printf '%s\n' "${f}"; return 0; }
+  done
+  return 1
+}
+
+try_root() {
+  root="$1"
+  [ -f "${root}/include/dftracer/dftracer.h" ] || return 1
+  libdir=$(find_libdir "${root}") || return 1
+  core=$(core_lib "${libdir}") || return 1
+  try_flags "-I$(shq "${root}/include")" \
+    "$(shq "${core}") -Wl,-rpath,$(shq "${libdir}") -Wl,-rpath-link,$(shq "${libdir}")"
+}
+
+# CMake keeps a user package registry in $HOME/.cmake that can point at
+# other build trees, and the sub-builds of the bundled dependencies read and
+# write it. So CMake runs with a new HOME ($1) that links every entry of the
+# real one except .cmake, and git in the sub-builds still finds the user's
+# config, credentials and ~/ paths. Limit: a relative include in ~/.gitconfig
+# that leaves HOME (../x) resolves from the new HOME. The skip of a made entry
+# is for bash dotglob, where both globs list the dot files.
+make_cmake_home() {
+  mkdir "$1" || return 1
+  [ -d "${HOME}" ] || return 0
+  for e in "${HOME}"/* "${HOME}"/.*; do
+    case "${e##*/}" in . | .. | .cmake | "*" | ".*") continue ;; esac
+    { [ -e "$1/${e##*/}" ] || [ -L "$1/${e##*/}" ]; } && continue
+    ln -s "${e}" "$1/" || return 1
+  done
+}
+
+run_cmake() { HOME="${work}/home" cmake "$@"; }
+
+# try_flags runs eval on pkg-config output, which escapes most special
+# characters with a backslash, so unescaped shell syntax, quotes or a lone
+# backslash are refused. A $ is refused even when escaped, as make would
+# expand it in Makevars.
+pc_safe() {
+  case "$1" in *"
+"* | *'$'*) return 1 ;; esac
+  ! printf '%s\n' "$1" | sed 's/\\.//g' | grep -q "[\\\`();&|<>'\"]"
+}
+
+# Builds DFTracer into inst/dftracer, which installs as <lib>/dftracer/dftracer.
+# The package library finds it through an rpath relative to itself.
+build_from_source() {
+  [ "${DFTRACER_R_BUILD}" = "0" ] && return 1
+  [ "$(uname -s)" = "Linux" ] || return 1
+  for tool in cmake readelf ldd patchelf; do
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+      echo "configure: ${tool} not found, cannot build DFTracer from source"
+      return 1
+    fi
+  done
+  prefix="$(pwd)/inst/dftracer"
+  case "${prefix}" in
+    *:*)
+      echo "configure: the build path has a colon, which a library search path cannot hold"
+      return 1 ;;
+  esac
+  work=$(mktemp -d) || return 1
+  src="${DFTRACER_R_SOURCE}"
+  if [ -z "${src}" ]; then
+    echo "configure: downloading DFTracer ${DFTRACER_R_REF}"
+    url="https://github.com/llnl-asr/dftracer/archive/${DFTRACER_R_REF}.tar.gz"
+    "${R_HOME}/bin/Rscript" -e "utils::download.file('${url}', '${work}/src.tar.gz', quiet = TRUE, mode = 'wb'); stopifnot(utils::untar('${work}/src.tar.gz', exdir = '${work}') == 0L)" ||
+      { rm -rf "${work}"; return 1; }
+    src="${work}/dftracer-${DFTRACER_R_REF}"
+  fi
+  echo "configure: building DFTracer from ${src}, this takes a few minutes"
+  log="${work}/build.log"
+  make_cmake_home "${work}/home" || { rm -rf "${work}"; return 1; }
+  # Positional parameters keep paths with spaces in one argument each.
+  set -- -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=${prefix}" \
+    "-DCMAKE_PREFIX_PATH=${prefix}" -DDFTRACER_BUILD_PYTHON_BINDINGS=OFF \
+    -DDFTRACER_LIBDIR_AS_LIB=ON -DCMAKE_DISABLE_FIND_PACKAGE_MPI=ON
+  jobs=$(nproc 2>/dev/null || echo 2)
+  # The first pass installs the bundled dependencies into the prefix, the
+  # second builds DFTracer against them.
+  if run_cmake -S "${src}" -B "${work}/build" "$@" -DDFTRACER_INSTALL_DEPENDENCIES=ON >"${log}" 2>&1 &&
+     run_cmake --build "${work}/build" -j "${jobs}" >>"${log}" 2>&1 &&
+     run_cmake -S "${src}" -B "${work}/build" "$@" -DDFTRACER_INSTALL_DEPENDENCIES=OFF >>"${log}" 2>&1 &&
+     run_cmake --build "${work}/build" -j "${jobs}" >>"${log}" 2>&1 &&
+     run_cmake --install "${work}/build" >>"${log}" 2>&1; then
+    rm -rf "${work}"
+    if ! slim_prefix "${prefix}" || ! check_copy "${prefix}"; then
+      echo "configure: could not prepare the DFTracer libraries"
+      rm -rf "${prefix}"
+      rmdir inst 2>/dev/null
+      return 1
+    fi
+  else
+    echo "configure: DFTracer build failed; last lines of the log:"
+    tail -n 30 "${log}"
+    rm -rf "${work}" "${prefix}"
+    # An empty inst/ makes R CMD check warn.
+    rmdir inst 2>/dev/null
+    return 1
+  fi
+  # Without a SONAME the package would record the core's build path.
+  libdir=$(find_libdir "${prefix}") && core=$(core_lib "${libdir}") &&
+    readelf -d "${core}" 2>/dev/null | grep -q '(SONAME)' &&
+    [ -f "${prefix}/include/dftracer/dftracer.h" ] &&
+    try_flags "-I$(shq "${prefix}/include")" \
+      "$(shq "${core}") -Wl,-rpath-link,$(shq "${libdir}")" ||
+    { rm -rf "${prefix}"; rmdir inst 2>/dev/null; return 1; }
+  # make turns $$ into $; the quotes keep the shell from expanding $ORIGIN.
+  DFT_LIBS="$(shq "${core}") -Wl,-rpath-link,$(shq "${libdir}") -Wl,-rpath,'\$\$ORIGIN/../dftracer/'$(shq "${libdir#"${prefix}/"}")"
+}
+
+# Prints the path from folder $1 to folder $2 as $ORIGIN/..., both physical.
+origin_path() {
+  DFT_FROM="$1" DFT_TO="$2" awk 'BEGIN {
+    from = ENVIRON["DFT_FROM"]; to = ENVIRON["DFT_TO"]
+    nf = split(from, a, "/"); nt = split(to, b, "/")
+    for (i = 1; i <= nf && i <= nt && a[i] "" == b[i] ""; i++) ;
+    out = "$ORIGIN"
+    for (j = i; j <= nf; j++) if (a[j] != "") out = out "/.."
+    for (j = i; j <= nt; j++) if (b[j] != "") out = out "/" b[j]
+    print out
+  }' </dev/null
+}
+
+# Strips the libraries in folder $1 and points each RUNPATH entry inside
+# the prefix ($2 as given, $3 physical) at the same folder from $ORIGIN, so
+# the tree still loads after R copies it. Paths outside the prefix stay.
+slim_libdir() (
+  cd "$1" || exit 1
+  here=$(pwd -P)
+  rm -rf cmake pkgconfig dftracer ./*.a ./*_dbg*
+  command -v readelf >/dev/null 2>&1 || exit 0
+  for f in *.so*; do
+    if [ -L "${f}" ] || [ ! -f "${f}" ]; then continue; fi
+    readelf -h "${f}" >/dev/null 2>&1 || continue
+    strip --strip-unneeded "${f}" 2>/dev/null
+    if command -v patchelf >/dev/null 2>&1; then
+      old=$(patchelf --print-rpath "${f}") || exit 1
+      new=
+      set -f
+      IFS=:
+      for e in ${old}; do
+        IFS=' 	
+'
+        rest=
+        case "${e}" in
+          "") continue ;;
+          "$2" | "$2"/*) rest=/${e#"$2"} ;;
+          "$3" | "$3"/*) rest=/${e#"$3"} ;;
+        esac
+        if [ -n "${rest}" ]; then
+          # A folder that no longer exists is dropped; one that resolves
+          # outside the prefix (through ..) becomes its real path.
+          t=$(cd -P "$3${rest}" 2>/dev/null && pwd -P) || continue
+          case "${t}" in
+            "$3" | "$3"/*) e=$(origin_path "${here}" "${t}") ;;
+            *) e=${t} ;;
+          esac
+        fi
+        case ":${new}:" in
+          *":${e}:"*) ;;
+          *) new=${new:+${new}:}${e} ;;
+        esac
+      done
+      IFS=' 	
+'
+      set +f
+      case ":${new}:" in
+        *':$ORIGIN:'*) ;;
+        *) new=${new:+${new}:}'$ORIGIN' ;;
+      esac
+      # patchelf turns RPATH into RUNPATH, which indirect loads ignore. A
+      # library with no search path gets RPATH, so it still uses the one
+      # of the library that loads it.
+      force=
+      if ! readelf -d "${f}" | grep -q '(RUNPATH)'; then force=--force-rpath; fi
+      patchelf ${force} --set-rpath "${new}" "${f}" || exit 1
+    fi
+    # R copies links as files, so each library keeps one name, its SONAME.
+    so=$(readelf -d "${f}" 2>/dev/null | sed -n 's/.*(SONAME)[^[]*\[\(.*\)\]$/\1/p')
+    if [ -n "${so}" ] && [ "${so}" != "${f}" ] &&
+       { [ -L "${so}" ] || [ ! -e "${so}" ]; }; then
+      rm -f "${so}"
+      mv "${f}" "${so}"
+    fi
+  done
+  # A library with no SONAME is loaded by its link names, so they stay as
+  # copies.
+  for f in *; do
+    if [ ! -L "${f}" ] || [ -d "${f}" ]; then continue; fi
+    t=$(readlink -f "./${f}")
+    if [ -f "${t}" ] && ! readelf -d "${t}" 2>/dev/null | grep -q '(SONAME)' &&
+       case "${t}" in "$3"/*) true ;; *) false ;; esac; then
+      cp "./${f}" "./${f}.tmp" && mv -f "./${f}.tmp" "./${f}"
+    else
+      rm -f "./${f}"
+    fi
+  done
+)
+
+# Keeps only the headers and the stripped shared libraries, slimming each
+# folder that holds libraries where it is.
+slim_prefix() {
+  rm -rf "$1/bin" "$1/share" "$1/etc" "$1/doc"
+  # The package compiles only against dftracer.h; Boost alone is 178 MB.
+  find "$1/include" -mindepth 1 -maxdepth 1 ! -name dftracer -exec rm -rf {} +
+  real=$(cd -P "$1" && pwd -P) || return 1
+  # A file link into another folder becomes a copy first, so no rename in
+  # that folder can leave it dead.
+  find "${real}" -path "${real}/include" -prune -o -type l -print |
+    while IFS= read -r f; do
+      t=$(readlink -f "${f}") && [ -f "${t}" ] || continue
+      # A link out of the prefix is not copied in: it would ship a system file.
+      case "${t}" in "${real}"/*) ;; *) continue ;; esac
+      if [ "$(cd -P "$(dirname "${f}")" && pwd -P)" != "$(dirname "${t}")" ]; then
+        cp "${t}" "${f}.tmp" && mv -f "${f}.tmp" "${f}" || exit 1
+      fi
+    done || return 1
+  # Folder links stay: RUNPATH entries may go through them.
+  find "${real}" -path "${real}/include" -prune -o -type d -print |
+    while IFS= read -r d; do
+      for f in "${d}"/*.so*; do
+        if [ -e "${f}" ] || [ -L "${f}" ]; then
+          slim_libdir "${d}" "$1" "${real}" || exit 1
+          break
+        fi
+      done
+    done
+}
+
+# Copies the tree as R does (links become files) and checks each library in
+# the copy: no search path may lead into the build tree, and ldd must find
+# every dependency outside it.
+check_copy() {
+  command -v ldd >/dev/null 2>&1 && command -v readelf >/dev/null 2>&1 ||
+    return 1
+  phys=$(cd -P "$1" && pwd -P) || return 1
+  tmp=$(mktemp -d) || return 1
+  status=1
+  if cp -RL "$1" "${tmp}/copy" && copy=$(cd -P "${tmp}/copy" && pwd -P) &&
+     CDPATH= DFT_P="$1" DFT_R="${phys}" DFT_C="${copy}" \
+       find "${copy}" -type f -name '*.so*' \
+       -exec sh -c '
+         set -f
+         for f do
+           readelf -h "$f" >/dev/null 2>&1 || continue
+           p=$(readelf -d "$f" | sed -n -e "s/.*(RUNPATH)[^[]*\[\(.*\)\]$/\1/p" \
+             -e "s/.*(RPATH)[^[]*\[\(.*\)\]$/\1/p")
+           # RUNPATH and RPATH come on two lines.
+           IFS=":
+"
+           for e in $p; do
+             case "$e" in
+               /* | "\$ORIGIN" | "\$ORIGIN"/* | "\${ORIGIN}" | "\${ORIGIN}"/*) ;;
+               *) printf "%s: relative search path: %s\n" "$f" "$e"; exit 1 ;;
+             esac
+             case "$e/" in
+               "$DFT_P"/* | "$DFT_R"/*)
+                 printf "%s: search path names the build tree: %s\n" "$f" "$e"
+                 exit 1 ;;
+             esac
+             t=$(cd -P "$e" 2>/dev/null && pwd -P) || continue
+             case "$t/" in
+               "$DFT_R"/*)
+                 printf "%s: search path names the build tree: %s\n" "$f" "$e"
+                 exit 1 ;;
+             esac
+           done
+           unset IFS
+           out=$(ldd "$f" 2>&1) || { printf "%s: %s\n" "$f" "$out"; exit 1; }
+           case "$out" in
+             *"not found"* | *"$DFT_P"/* | *"$DFT_R"/*)
+               printf "%s:\n%s\n" "$f" "$out"; exit 1 ;;
+           esac
+           # A found path may reach the build tree through a link, and a
+           # relative one depends on the folder. A path may hold spaces, so
+           # take each one whole from its ldd line.
+           printf "%s\n" "$out" |
+             sed -n -e "s/.* => \(.*\) (0x[0-9a-f]*)$/\1/p" \
+               -e "s/^[[:space:]]*\([^[:space:]].*\/.*\) (0x[0-9a-f]*)$/\1/p" |
+             while IFS= read -r w; do
+               case "$w" in "" | /*) ;; *) exit 1 ;; esac
+               r=$(readlink -f "$w" 2>/dev/null) || r=$w
+               case "$r/" in "$DFT_R"/*) exit 1 ;; esac
+             done || { printf "%s:\n%s\n" "$f" "$out"; exit 1; }
+           # R may load the package without the LD_LIBRARY_PATH seen here, so
+           # a dependency the tree bundles must resolve into the copy without it.
+           (unset LD_LIBRARY_PATH; ldd "$f" 2>&1) |
+             sed -n "s/^[[:space:]]*\(.* => .*\)$/\1/p" |
+             while IFS= read -r l; do
+               n=${l%% => *}
+               w=${l#* => }
+               pat=$(printf "%s\n" "$n" | sed "s/[][*?\\\\]/\\\\&/g")
+               find "$DFT_C" -name "$pat" | grep -q . || continue
+               r=$(readlink -f "${w% (0x*)}" 2>/dev/null) || exit 1
+               case "$r" in "$DFT_C"/*) ;; *) exit 1 ;; esac
+             done || {
+               printf "%s: a bundled library resolves outside the copy\n" "$f"
+               exit 1
+             }
+         done' sh {} +; then
+    status=0
+  fi
+  rm -rf "${tmp}"
+  return "${status}"
+}
+
+# An absolute DFTRACER_ROOT, so its rpath works from any folder. A root that
+# cd cannot enter stays as given, so the check below still rejects it. The
+# package build folder is temporary, so a root inside it cannot work.
+if [ "${DFTRACER_R_STUB}" != "1" ] && [ -n "${DFTRACER_ROOT}" ]; then
+  abs=$(CDPATH='' cd -P -- "${DFTRACER_ROOT}" 2>/dev/null && pwd -P) &&
+    DFTRACER_ROOT="${abs}"
+  case "${DFTRACER_ROOT}/" in
+    "$(pwd -P)"/*)
+      echo "configure: error: DFTRACER_ROOT=${DFTRACER_ROOT} is inside the package source"
+      echo "configure: install DFTracer elsewhere, or unset DFTRACER_ROOT to build it here"
+      exit 1
+      ;;
+  esac
+fi
+# A DFTracer built here by an earlier run must not ship with another result.
+rm -rf inst/dftracer
+
+found=no
+if [ "${DFTRACER_R_STUB}" = "1" ]; then
+  echo "configure: DFTRACER_R_STUB=1, building the no-op stub"
+elif [ -n "${DFTRACER_ROOT}" ]; then
+  if ! try_root "${DFTRACER_ROOT}"; then
+    echo "configure: error: DFTRACER_ROOT=${DFTRACER_ROOT} has no usable DFTracer"
+    echo "configure: it needs include/dftracer/dftracer.h with initialize_typed_region"
+    echo "configure: and lib/libdftracer_core.so that matches the header"
+    exit 1
+  fi
+  found="${DFTRACER_ROOT}"
+elif pkg-config --exists dftracer 2>/dev/null &&
+     pc_cflags=$(pkg-config --cflags dftracer) && pc_libs=$(pkg-config --libs dftracer) &&
+     { pc_safe "${pc_cflags} ${pc_libs}" ||
+       { echo "configure: pkg-config output for dftracer has shell syntax, skipping it"; false; }; } &&
+     try_flags "${pc_cflags}" "${pc_libs}"; then
+  found="pkg-config"
+else
+  pydir=$(python3 -c "import dftracer, os; print(os.path.dirname(dftracer.__file__))" 2>/dev/null)
+  if [ -n "${pydir}" ] && try_root "${pydir}"; then
+    found="${pydir}"
+  elif build_from_source; then
+    found="a build from source"
+  fi
+fi
+
+if [ "${found}" = "no" ]; then
+  echo "configure: DFTracer not found, building the no-op stub"
+else
+  echo "configure: DFTracer found at ${found}"
+fi
+
+# Escapes the characters that are special in a sed replacement.
+sed_escape() { printf '%s\n' "$1" | sed -e 's/[\\&|]/\\&/g'; }
+
+sed -e "s|@DFT_CPPFLAGS@|$(sed_escape "${DFT_CPPFLAGS}")|" \
+  -e "s|@DFT_LIBS@|$(sed_escape "${DFT_LIBS}")|" src/Makevars.in > src/Makevars

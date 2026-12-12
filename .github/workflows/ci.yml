@@ -1,0 +1,162 @@
+name: R CMD check
+
+# Pull requests only: a merge into develop carries the content the pull request
+# already checked.
+on:
+  pull_request:
+    branches: [main, develop]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      dftracer_ref:
+        description: DFTracer branch, tag or commit to build against
+        default: develop
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DFTRACER_REF: ${{ inputs.dftracer_ref || 'develop' }}
+  DFTRACER_PREFIX: ${{ github.workspace }}/../dft
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # DFTracer built here with CMake and found through DFTRACER_ROOT.
+          - mode: real
+            r: release
+          - mode: real
+            r: oldrel-1
+          # R devel changes subsetting; the traced tests skip under the stub.
+          - mode: real
+            r: devel
+          # No DFTracer installed: configure builds the pinned commit itself.
+          - mode: source
+            r: release
+          - mode: stub
+            r: release
+          - mode: stub
+            r: devel
+          # The oldest R in DESCRIPTION. CRAN's current testthat needs R 4.1,
+          # so this job installs packages from a dated snapshot.
+          - mode: stub
+            r: "4.0"
+            snapshot: "2024-01-01"
+
+    name: R-${{ matrix.r }}-${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+          use-public-rspm: true
+
+      - name: Pin CRAN to a snapshot
+        if: matrix.snapshot
+        run: |
+          echo 'options(repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/noble/${{ matrix.snapshot }}"))' >> ~/.Rprofile
+
+      - name: Install R dependencies
+        uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          dependencies: '"all"'
+          extra-packages: any::rcmdcheck
+
+      - name: Resolve the DFTracer commit
+        if: matrix.mode == 'real'
+        id: dft
+        run: |
+          sha=$(git ls-remote https://github.com/llnl-asr/dftracer.git "$DFTRACER_REF" | head -n 1 | cut -f 1)
+          [ -n "$sha" ] || sha="$DFTRACER_REF"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Restore DFTracer
+        if: matrix.mode == 'real'
+        id: dft-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.DFTRACER_PREFIX }}
+          key: ${{ runner.os }}-dftracer-${{ steps.dft.outputs.sha }}
+
+      - name: Build DFTracer
+        if: matrix.mode == 'real' && steps.dft-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake patchelf python3-dev zlib1g-dev
+          git clone https://github.com/llnl-asr/dftracer.git "$RUNNER_TEMP/dftracer"
+          cd "$RUNNER_TEMP/dftracer"
+          git checkout "${{ steps.dft.outputs.sha }}"
+          opts="-DCMAKE_INSTALL_PREFIX=$DFTRACER_PREFIX -DCMAKE_PREFIX_PATH=$DFTRACER_PREFIX \
+            -DDFTRACER_BUILD_PYTHON_BINDINGS=OFF -DDFTRACER_LIBDIR_AS_LIB=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_MPI=ON"
+          # The first pass installs the bundled dependencies into the prefix,
+          # the second builds DFTracer against them.
+          cmake -S . -B build $opts -DDFTRACER_INSTALL_DEPENDENCIES=ON
+          cmake --build build -j "$(nproc)"
+          cmake -S . -B build $opts -DDFTRACER_INSTALL_DEPENDENCIES=OFF
+          cmake --build build -j "$(nproc)"
+          cmake --install build
+
+      - name: Check with DFTracer
+        if: matrix.mode == 'real'
+        env:
+          DFTRACER_ROOT: ${{ env.DFTRACER_PREFIX }}
+          DFT_EXPECT_AVAILABLE: "1"
+        run: |
+          R CMD build .
+          R CMD check --no-manual dftracer_*.tar.gz
+
+      - name: Install with a DFTracer root that has a space
+        if: matrix.mode == 'real'
+        run: |
+          cp -a "$DFTRACER_PREFIX" "$RUNNER_TEMP/dft root"
+          mkdir "$RUNNER_TEMP/lib sp"
+          DFTRACER_ROOT="$RUNNER_TEMP/dft root" \
+            R CMD INSTALL --library="$RUNNER_TEMP/lib sp" dftracer_*.tar.gz
+          Rscript -e 'library(dftracer, lib.loc = file.path(Sys.getenv("RUNNER_TEMP"), "lib sp")); stopifnot(dft_available())'
+
+      - name: Check with DFTracer built by configure
+        if: matrix.mode == 'source'
+        env:
+          DFT_EXPECT_AVAILABLE: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake patchelf python3-dev zlib1g-dev
+          sh tools/test-configure.sh
+          bash tools/test-configure.sh
+          R CMD build .
+          R CMD check --no-manual dftracer_*.tar.gz
+          grep "configure: DFTracer found at a build from source" \
+            dftracer.Rcheck/00install.out
+
+      - name: Check the no-op stub
+        if: matrix.mode == 'stub'
+        env:
+          DFTRACER_R_STUB: "1"
+          DFT_EXPECT_AVAILABLE: "0"
+          _R_CHECK_CRAN_INCOMING_REMOTE_: "false"
+        run: |
+          R CMD build .
+          R CMD check --no-manual --as-cran dftracer_*.tar.gz
+
+      - name: Upload the check log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: check-${{ matrix.r }}-${{ matrix.mode }}
+          path: dftracer.Rcheck/00check.log

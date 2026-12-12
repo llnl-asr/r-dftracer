@@ -1,0 +1,6 @@
+src/Makevars
+src/*.o
+src/*.so
+*.tar.gz
+*.Rcheck/
+inst/dftracer/
