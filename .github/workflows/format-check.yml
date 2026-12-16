@@ -1,0 +1,31 @@
+name: Check code formatting
+
+# Pull requests only: a merge into develop carries the content the pull request
+# already checked.
+on:
+  pull_request:
+    branches: [main, develop]
+    paths: ["src/**", ".clang-format", ".github/workflows/format-check.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  c-format-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format-19
+
+      - name: Test formatting
+        run: |
+          find src \( -name "*.c" -o -name "*.h" \) -print0 \
+            | xargs -0 clang-format-19 --dry-run -Werror

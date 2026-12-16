@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+
+PKG_CPPFLAGS = @DFT_CPPFLAGS@
+PKG_LIBS = @DFT_LIBS@ -pthread
